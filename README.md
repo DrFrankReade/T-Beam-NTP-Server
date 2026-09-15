@@ -31,7 +31,7 @@ NTP itself is always UTC. Local time and daylight-saving settings only affect th
 
 ## Current Build
 
-- Firmware version: `v0.1.14`
+- Firmware version: `v0.1.15`
 - PlatformIO environment: `ttgo-t-beam`
 - Upload/monitor port: `COM22`
 - Build output: project-local `.pio/build/ttgo-t-beam`
@@ -63,7 +63,7 @@ Firmware-only `upload` preserves LittleFS settings. `uploadfs` replaces the enti
 Combined release images are named like:
 
 ```text
-t-beam-ntp-server-v0.1.14-combined.bin
+t-beam-ntp-server-v0.1.15-combined.bin
 ```
 
 This image includes the bootloader, partition table, boot app data, firmware, and LittleFS portal/settings defaults. Flashing it is intentionally simple and will erase the previous contents of the device, including saved settings.
@@ -78,14 +78,14 @@ Then flash the combined image. Replace `COM22` with your serial port:
 
 ```powershell
 py -m esptool --chip esp32 --port COM22 --baud 460800 erase_flash
-py -m esptool --chip esp32 --port COM22 --baud 460800 write_flash -z 0x0 t-beam-ntp-server-v0.1.14-combined.bin
+py -m esptool --chip esp32 --port COM22 --baud 460800 write_flash -z 0x0 t-beam-ntp-server-v0.1.15-combined.bin
 ```
 
 If you already have PlatformIO installed, its bundled esptool also works:
 
 ```powershell
 & "$env:USERPROFILE\.platformio\penv\Scripts\python.exe" -m esptool --chip esp32 --port COM22 --baud 460800 erase_flash
-& "$env:USERPROFILE\.platformio\penv\Scripts\python.exe" -m esptool --chip esp32 --port COM22 --baud 460800 write_flash -z 0x0 t-beam-ntp-server-v0.1.14-combined.bin
+& "$env:USERPROFILE\.platformio\penv\Scripts\python.exe" -m esptool --chip esp32 --port COM22 --baud 460800 write_flash -z 0x0 t-beam-ntp-server-v0.1.15-combined.bin
 ```
 
 After flashing, reset the board and join the default AP shown below.

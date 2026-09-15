@@ -61,7 +61,7 @@ static constexpr uint32_t FACTORY_RESET_CONFIRM_WINDOW_MS = 30000;
 static constexpr uint32_t OLED_MANUAL_CYCLE_PAUSE_MS = 30000;
 
 // The version is consumed by the web UI, OLED splash, README, and release helper.
-static constexpr const char *FIRMWARE_VERSION = "v0.1.14";
+static constexpr const char *FIRMWARE_VERSION = "v0.1.15";
 static constexpr const char *DEFAULT_POSIX_TZ = "PST8PDT,M3.2.0/2,M11.1.0/2";
 static constexpr const char *DEFAULT_IANA_TIME_ZONE = "America/Los_Angeles";
 static constexpr const char *DEFAULT_AP_PASSWORD = "tbeam-ntp";
