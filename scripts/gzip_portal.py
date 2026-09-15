@@ -6,6 +6,8 @@ Import("env")
 
 
 def gzip_bytes(data):
+    # mtime=0 makes the generated .gz deterministic, so rebuilds only touch the
+    # filesystem image when index.html content actually changed.
     output = io.BytesIO()
     with gzip.GzipFile(fileobj=output, mode="wb", compresslevel=9, mtime=0) as gz_file:
         gz_file.write(data)

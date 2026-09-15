@@ -1,4 +1,5 @@
 {
+  "performanceMode": false,
   "networkMode": "standaloneAp",
   "hostname": "tbeam-ntp",
   "wifi": {
@@ -84,6 +85,7 @@
   },
   "power": {
     "chargeEnabled": true,
+    "gnssBackupEnabled": false,
     "chargeCurrentMa": 280,
     "chargeTargetMv": 4100,
     "vbusCurrentLimitMa": 500,

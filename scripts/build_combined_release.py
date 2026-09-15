@@ -9,11 +9,12 @@ from pathlib import Path
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-BUILD_DIR = Path.home() / ".platformio" / "build" / "tbeam_ntp_server" / "ttgo-t-beam"
+BUILD_DIR = PROJECT_ROOT / ".pio" / "build" / "ttgo-t-beam"
 PLATFORMIO_DIR = Path.home() / ".platformio"
 
 
 def firmware_version() -> str:
+    """Read the firmware version from the source so release filenames stay aligned."""
     main_cpp = PROJECT_ROOT / "src" / "main.cpp"
     for line in main_cpp.read_text().splitlines():
         if "FIRMWARE_VERSION" in line and '"' in line:
@@ -36,6 +37,7 @@ def sha256(path: Path) -> str:
 
 
 def merge_combined_binary(output: Path) -> None:
+    """Merge every flash region needed by users into one offset-0 ESP32 image."""
     tool_dir = required_file(PLATFORMIO_DIR / "packages" / "tool-esptoolpy")
     esptool = required_file(tool_dir / "esptool.py")
     python = required_file(PLATFORMIO_DIR / "penv" / "Scripts" / "python.exe")
@@ -48,6 +50,9 @@ def merge_combined_binary(output: Path) -> None:
         / "boot_app0.bin"
     )
 
+    # Offsets mirror partitions.csv and the Arduino ESP32 boot layout. The
+    # LittleFS image is included so flashing this one file resets portal assets
+    # and default settings along with firmware.
     parts = [
         ("0x1000", required_file(BUILD_DIR / "bootloader.bin")),
         ("0x8000", required_file(BUILD_DIR / "partitions.bin")),
@@ -58,6 +63,8 @@ def merge_combined_binary(output: Path) -> None:
 
     output.parent.mkdir(parents=True, exist_ok=True)
     env = os.environ.copy()
+    # esptool.py imports sibling modules from its package directory when invoked
+    # as a script from outside that directory.
     env["PYTHONPATH"] = str(tool_dir)
     command = [
         str(python),
@@ -66,9 +73,9 @@ def merge_combined_binary(output: Path) -> None:
         "esp32",
         "merge_bin",
         "--flash_mode",
-        "qio",
+        "dio",
         "--flash_freq",
-        "80m",
+        "40m",
         "--flash_size",
         "4MB",
         "-o",

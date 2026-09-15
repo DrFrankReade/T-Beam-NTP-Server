@@ -1,5 +1,7 @@
 // GPS parsing, PPS discipline, UTC/local time, timezone, and Maidenhead helpers.
 
+// Civil-date conversion kept independent of libc timezone state. GPS gives UTC
+// fields, so using mktime() here would accidentally involve the local TZ rules.
 static int64_t daysFromCivil(int y, unsigned m, unsigned d) {
   y -= m <= 2;
   const int era = (y >= 0 ? y : y - 399) / 400;
@@ -23,6 +25,7 @@ static void setSystemTime(uint64_t unixUsec) {
 }
 
 static void setClockAnchor(time_t epoch, uint64_t anchorUsec, bool ppsDisciplined) {
+  // Reject obviously bogus GPS startup dates so NTP never serves 1970-era time.
   if (epoch < 1700000000) {
     return;
   }
@@ -38,6 +41,9 @@ static bool getClockUnixUsec(uint64_t &unixUsec) {
   if (!clockValid) {
     return false;
   }
+
+  // The anchor is a UTC second tied to esp_timer microseconds. After that, the
+  // monotonic ESP timer carries time forward until the next NMEA/PPS update.
   uint64_t now = esp_timer_get_time();
   uint64_t elapsed = now >= clockAnchorUsec ? now - clockAnchorUsec : 0;
   unixUsec = static_cast<uint64_t>(clockAnchorEpoch) * 1000000ULL + elapsed;
@@ -79,6 +85,8 @@ static bool lookupTimeZonePreset(const char *zoneName, String &posixRule) {
     return false;
   }
 
+  // The TSV intentionally stores current POSIX rules only, not historical IANA
+  // transition data. It is editable or replaceable without rebuilding firmware.
   File file = LittleFS.open(TIMEZONE_DB_PATH, "r");
   if (!file) {
     return false;
@@ -142,6 +150,8 @@ static bool applyPosixTimezoneRule(const String &rule) {
     return false;
   }
 
+  // setenv/tzset are relatively expensive and global. Reapply only when the
+  // selected rule changes, then all localtime_r calls use the same rule.
   if (!posixTimezoneApplied || activePosixTimezone != rule) {
     setenv("TZ", rule.c_str(), 1);
     tzset();
@@ -210,6 +220,9 @@ static String maidenhead(double lat, double lon) {
   if (lat < -90.0 || lat > 90.0 || lon < -180.0 || lon > 180.0) {
     return "";
   }
+
+  // Six-character Maidenhead: field, square, then subsquare. The OLED and web
+  // UI use this for ham-radio-friendly location without needing map data.
   lon += 180.0;
   lat += 90.0;
 
@@ -235,6 +248,7 @@ static String maidenhead(double lat, double lon) {
 
 static void IRAM_ATTR onPps() {
   uint64_t now = esp_timer_get_time();
+  // ISR work stays minimal: capture the edge timestamp and let loop() do math.
   portENTER_CRITICAL_ISR(&ppsMux);
   isrPpsUsec = now;
   isrPpsCount++;
@@ -265,12 +279,17 @@ static void handlePps() {
   lastPpsMs = millis();
 
   if (clockValid) {
+    // PPS refines phase. Round elapsed time to the nearest whole second so a
+    // slightly late loop pass does not drift the UTC anchor off the pulse edge.
     uint64_t elapsed = ppsUsec >= clockAnchorUsec ? ppsUsec - clockAnchorUsec : 1000000ULL;
     uint32_t wholeSeconds = max<uint32_t>(1, (elapsed + 500000ULL) / 1000000ULL);
     setClockAnchor(clockAnchorEpoch + wholeSeconds, ppsUsec, true);
   } else if (lastNmeaEpoch > 0 && millis() - lastNmeaUpdateMs < 2000) {
+    // On initial lock, a fresh NMEA second followed by PPS means the pulse marks
+    // the next UTC second edge.
     setClockAnchor(lastNmeaEpoch + 1, ppsUsec, true);
   }
+  publishNtpClock();
 }
 
 static void consumeGps() {
@@ -289,6 +308,8 @@ static void consumeGps() {
     uint64_t timeUsec = nowUsec;
     uint32_t centiseconds = gps.time.centisecond();
     if (centiseconds <= 99) {
+      // TinyGPS exposes NMEA fractional time as centiseconds. Back out that
+      // offset to approximate when the reported whole second occurred.
       timeUsec -= static_cast<uint64_t>(centiseconds) * 10000ULL;
     }
 
@@ -300,5 +321,6 @@ static void consumeGps() {
       setClockAnchor(epoch, timeUsec, false);
     }
   }
+  publishNtpClock();
 }
 

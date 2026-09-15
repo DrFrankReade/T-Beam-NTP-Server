@@ -15,7 +15,31 @@ static void drawText(int y, const String &text, const uint8_t *font) {
   display.drawString(0, y, text);
 }
 
-static void drawTimePage(const String &title, const String &timestamp, bool servingTime) {
+static bool gpsNmeaSeen() {
+  return gps.charsProcessed() > 0;
+}
+
+static String timeUnavailableTitle(bool gpsSeen, bool gpsFix) {
+  if (!gpsSeen) {
+    return "NO GPS";
+  }
+  if (!gpsFix) {
+    return "NO FIX";
+  }
+  return "NO TIME";
+}
+
+static String timeUnavailableDetail(bool gpsSeen, bool gpsFix) {
+  if (!gpsSeen) {
+    return "NMEA absent";
+  }
+  if (!gpsFix) {
+    return "GPS seen";
+  }
+  return "NTP gated";
+}
+
+static void drawTimePage(const String &title, const String &timestamp, bool servingTime, bool gpsSeen, bool gpsFix) {
   display.setTextAlignment(TEXT_ALIGN_LEFT);
   display.setFont(ArialMT_Plain_10);
   drawLine(0, title);
@@ -24,8 +48,8 @@ static void drawTimePage(const String &title, const String &timestamp, bool serv
     display.setFont(ArialMT_Plain_10);
     drawCentered(48, timestamp.substring(0, 10), ArialMT_Plain_10);
   } else {
-    drawCentered(20, "NO GPS", ArialMT_Plain_24);
-    drawCentered(48, "TIME", ArialMT_Plain_10);
+    drawCentered(20, timeUnavailableTitle(gpsSeen, gpsFix), ArialMT_Plain_24);
+    drawCentered(48, timeUnavailableDetail(gpsSeen, gpsFix), ArialMT_Plain_10);
   }
 }
 
@@ -49,6 +73,8 @@ static void drawScrollingText(int y, const String &text, const uint8_t *font) {
     return;
   }
 
+  // Loop the text with a gap so long AP names/passwords remain readable without
+  // resizing the whole screen layout.
   constexpr int gapPx = 28;
   uint32_t span = static_cast<uint32_t>(width + gapPx);
   int offset = static_cast<int>((millis() / 90UL) % span);
@@ -159,6 +185,8 @@ static void drawLowBatteryOverlay() {
     return;
   }
 
+  // Draw last, in inverse video, so every normal page gets the same warning
+  // without each page needing to reserve permanent space for it.
   const String label = "LOW BATTERY";
   display.setFont(ArialMT_Plain_10);
   int width = min(128, display.getStringWidth(label) + 6);
@@ -176,7 +204,7 @@ static void drawOledSummaryPage(uint64_t nowUsec, bool servingTime, bool gpsFix)
   drawLine(12, servingTime ? "UTC " + formatUtc(nowUsec).substring(11) : "NTP gated: no GPS");
   drawLine(24, servingTime ? "LOC " + formatLocal(nowUsec).substring(11) : "LOC not synced");
   drawLine(36, String("GPS ") + (gpsFix ? "fix" : "no fix") + " PPS " + (hasRecentPps() ? "lock" : "wait"));
-  drawLine(48, String("NTP ") + ntpRequestCount + "/" + ntpSuppressedCount + " DNS " + dnsQueryCount);
+  drawLine(48, String("NTP ") + ntpRequestCount.load() + "/" + ntpSuppressedCount.load() + " DNS " + dnsQueryCount);
 }
 
 static void drawOledGridPage(bool gpsFix) {
@@ -211,6 +239,18 @@ static void drawOledPowerPage() {
   drawText(48, powerState.warning ? String("Bat warning") : String("Temp ") + String(powerState.temperatureC, 0) + "C", ArialMT_Plain_16);
 }
 
+static void drawOledOperatingProfilePage() {
+  // Match the UTC/local/grid layout and show the boot-active profile, even if
+  // a different profile has been saved for the next reboot.
+  String mode = activePerformanceMode ? "Performance" : "Standard";
+  display.setTextAlignment(TEXT_ALIGN_LEFT);
+  display.setFont(ArialMT_Plain_10);
+  drawLine(0, "Operating Profile");
+  bool compact = oledTextExceedsWidth(mode, ArialMT_Plain_24);
+  drawCentered(compact ? 20 : 17, mode, compact ? ArialMT_Plain_16 : ArialMT_Plain_24);
+  drawCentered(48, String(getCpuFrequencyMhz()) + " MHz", ArialMT_Plain_10);
+}
+
 static void drawOledPage(uint64_t nowUsec, bool servingTime, bool gpsFix) {
   display.clear();
   display.setTextAlignment(TEXT_ALIGN_LEFT);
@@ -221,10 +261,10 @@ static void drawOledPage(uint64_t nowUsec, bool servingTime, bool gpsFix) {
     drawOledSummaryPage(nowUsec, servingTime, gpsFix);
     break;
   case 1:
-    drawTimePage("UTC", servingTime ? formatUtc(nowUsec) : "", servingTime);
+    drawTimePage("UTC", servingTime ? formatUtc(nowUsec) : "", servingTime, gpsNmeaSeen(), gpsFix);
     break;
   case 2:
-    drawTimePage("Local Time", servingTime ? formatLocal(nowUsec) : "", servingTime);
+    drawTimePage("Local Time", servingTime ? formatLocal(nowUsec) : "", servingTime, gpsNmeaSeen(), gpsFix);
     break;
   case 3:
     drawOledGridPage(gpsFix);
@@ -235,8 +275,11 @@ static void drawOledPage(uint64_t nowUsec, bool servingTime, bool gpsFix) {
   case 5:
     drawOledNetworkPage();
     break;
-  default:
+  case 6:
     drawOledPowerPage();
+    break;
+  case 7:
+    drawOledOperatingProfilePage();
     break;
   }
 
@@ -281,12 +324,16 @@ static void updateOledAutoCycle() {
       millis() - lastOledCycleMs < static_cast<uint32_t>(settings.oledCycleSeconds) * 1000UL) {
     return;
   }
+  // Manual button navigation pauses here for OLED_MANUAL_CYCLE_PAUSE_MS, which
+  // keeps the user-selected page visible without disabling automatic cycling.
   oledPage = (oledPage + 1) % OLED_PAGE_COUNT;
   lastOledCycleMs = millis();
   lastOledUpdateMs = 0;
 }
 
 static bool oledRefreshDue() {
+  // Normal pages can refresh slowly. Scrolling text and blinking low-battery
+  // overlay need a faster cadence to look intentional.
   uint32_t refreshMs = (powerState.warning || networkPageHasScrollingText()) ? 250UL : 1000UL;
   if (millis() - lastOledUpdateMs < refreshMs) {
     return false;
@@ -298,6 +345,8 @@ static bool oledRefreshDue() {
 static void factoryResetSettings(const char *reason) {
   Serial.printf("Factory reset requested: %s\n", reason ? reason : "user button");
   showFactoryResetPrompt();
+  // Factory reset removes only the user settings overlay. The LittleFS default
+  // settings, portal, and timezone database remain intact.
   if (littleFsFileExists("/settings.json")) {
     LittleFS.remove("/settings.json");
   }
@@ -335,6 +384,8 @@ static bool waitForButtonRelease(uint32_t timeoutMs) {
 }
 
 static void waitForResetConfirmationHold() {
+  // Two deliberate long holds are required at boot: one to request reset, a
+  // release, then a second hold to confirm. Early release falls back to AP mode.
   uint32_t confirmUntilMs = millis() + FACTORY_RESET_CONFIRM_WINDOW_MS;
   while (beforeDeadline(confirmUntilMs)) {
     if (!userButtonPressed()) {
@@ -360,6 +411,8 @@ static void checkBootFactoryReset() {
     return;
   }
 
+  // Boot button behavior is intentionally overloaded but only at boot:
+  // release before 10 seconds forces AP mode, hold through confirmation resets.
   Serial.println("User button held at boot; release before 10 seconds to force AP mode");
   showBootButtonPrompt();
   if (!waitForContinuousButtonHold(USER_BUTTON_FACTORY_RESET_MS)) {
@@ -390,6 +443,8 @@ static void updateOled() {
 
   uint64_t nowUsec = 0;
   bool synced = getClockUnixUsec(nowUsec);
+  // Match NTP policy: show useful status, but mark time pages unsynced unless a
+  // fresh GPS time source exists.
   bool servingTime = synced && hasFreshGpsTime();
   bool gpsFix = hasFreshGpsFix();
 
@@ -431,6 +486,8 @@ static void handleUserButton() {
       pauseOledAutoCycle();
     } else {
       uint32_t pressDuration = pressedAtMs ? millis() - pressedAtMs : 0;
+      // A press that only woke the display should not immediately advance the
+      // page, and long runtime holds are ignored rather than treated as reset.
       if (!pressWokeDisplay && pressDuration < USER_BUTTON_FACTORY_RESET_MS) {
         oledPage = (oledPage + 1) % OLED_PAGE_COUNT;
         pauseOledAutoCycle();

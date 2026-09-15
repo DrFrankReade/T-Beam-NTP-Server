@@ -31,9 +31,11 @@ NTP itself is always UTC. Local time and daylight-saving settings only affect th
 
 ## Current Build
 
-- Firmware version: `v0.1.10`
+- Firmware version: `v0.1.14`
 - PlatformIO environment: `ttgo-t-beam`
-- Upload port: `COM28`
+- Upload/monitor port: `COM22`
+- Build output: project-local `.pio/build/ttgo-t-beam`
+- Flash: DIO at 40 MHz for compatibility in both operating profiles
 - Filesystem: LittleFS, 1 MB at `0x300000`
 - App partition: no OTA, about 3 MB
 - Bluetooth: not used by the firmware
@@ -54,12 +56,14 @@ $env:PYTHONIOENCODING='utf-8'
 
 `uploadfs` installs `data/index.html`, `data/settings.default.json`, and the timezone preset file. A PlatformIO pre-script generates `data/index.html.gz` from the readable portal source so browsers use less airtime. Runtime settings are saved to `/settings.json` only when the portal Save action is used.
 
+Firmware-only `upload` preserves LittleFS settings. `uploadfs` replaces the entire filesystem, including `/settings.json`: export the existing `/api/settings` response before a filesystem update and restore it through `/api/save`, or include the preserved settings in the filesystem image. Older settings without `performanceMode` select Standard.
+
 ### Combined Binary Release Flash
 
-GitHub releases include a single combined image named like:
+Combined release images are named like:
 
 ```text
-t-beam-ntp-server-v0.1.10-combined.bin
+t-beam-ntp-server-v0.1.14-combined.bin
 ```
 
 This image includes the bootloader, partition table, boot app data, firmware, and LittleFS portal/settings defaults. Flashing it is intentionally simple and will erase the previous contents of the device, including saved settings.
@@ -70,18 +74,18 @@ Install the usual ESP32 flashing tool:
 py -m pip install esptool
 ```
 
-Then flash the combined image. Replace `COM28` with your serial port:
+Then flash the combined image. Replace `COM22` with your serial port:
 
 ```powershell
-py -m esptool --chip esp32 --port COM28 --baud 460800 erase_flash
-py -m esptool --chip esp32 --port COM28 --baud 460800 write_flash -z 0x0 t-beam-ntp-server-v0.1.10-combined.bin
+py -m esptool --chip esp32 --port COM22 --baud 460800 erase_flash
+py -m esptool --chip esp32 --port COM22 --baud 460800 write_flash -z 0x0 t-beam-ntp-server-v0.1.14-combined.bin
 ```
 
 If you already have PlatformIO installed, its bundled esptool also works:
 
 ```powershell
-& "$env:USERPROFILE\.platformio\penv\Scripts\python.exe" -m esptool --chip esp32 --port COM28 --baud 460800 erase_flash
-& "$env:USERPROFILE\.platformio\penv\Scripts\python.exe" -m esptool --chip esp32 --port COM28 --baud 460800 write_flash -z 0x0 t-beam-ntp-server-v0.1.10-combined.bin
+& "$env:USERPROFILE\.platformio\penv\Scripts\python.exe" -m esptool --chip esp32 --port COM22 --baud 460800 erase_flash
+& "$env:USERPROFILE\.platformio\penv\Scripts\python.exe" -m esptool --chip esp32 --port COM22 --baud 460800 write_flash -z 0x0 t-beam-ntp-server-v0.1.14-combined.bin
 ```
 
 After flashing, reset the board and join the default AP shown below.
@@ -111,6 +115,42 @@ NTP intentionally fails closed: requests are counted but no NTP response is sent
 The T-Beam can also join an existing WiFi network by selecting Client Mode with AP Fallback in the portal and entering the Network Client SSID/password. In client mode it serves NTP on its assigned or static IPv4 address. Your router or clients can then be configured to use the T-Beam IP or hostname as an NTP source. DHCP and DNS servers are inactive, since it's assumed that the local router will be handling these services. If the client connection fails or is later lost, the device falls back to standalone AP mode.
 
 Standalone AP security is configurable as Open, WPA2-Personal, WPA/WPA2 legacy, WPA2/WPA3 transition, or WPA3-Personal. WEP sucks and ESP32 SoftAP doesn't support it anyway.
+
+## Operating Profiles
+
+The portal's **Performance mode** checkbox selects one of two profiles. Press **Save**, then **Reboot** to activate the saved choice. Saving alone keeps the current profile running. The portal shows the active profile and actual CPU clock, the saved choice, and any unsaved selection or pending reboot.
+
+| Checkbox | Profile | CPU | Main loop delay | WiFi client (STA) power saving |
+| --- | --- | --- | --- | --- |
+| Unchecked (default) | Standard | 80 MHz | 10 ms | Minimum modem sleep |
+| Checked | Performance | Up to 240 MHz | 1 ms | Disabled |
+
+Standard reduces CPU power and allows the connected STA radio to sleep between the router's wake intervals. In standalone AP mode the radio stays awake in both profiles. CPU clock readback shows the speed actually supported by the chip. Flash remains DIO/40 MHz in both profiles.
+
+Performance gives UDP/123 a dedicated preemptive FreeRTOS task at priority 3 on core 1, above the HTTP/OLED/main-loop task at priority 1. It blocks waiting for packets instead of polling; incoming NTP work can interrupt ordinary HTTP handling and OLED work. The worker yields for one scheduler tick after every eight datagrams, including malformed packets, to keep GPS parsing, power protection, the UI, and watchdog service running. WiFi and TCP/IP system tasks retain their higher priorities. Standard keeps cooperative NTP servicing. `/api/status` reports the active worker, priority, core, stack headroom, and socket recovery diagnostics under `ntpService`. A task-allocation failure falls back to cooperative service and is reported there.
+
+Both profiles use the same GPS/PPS clock source and suppress replies when GPS time or fix data exceeds the existing 10-second freshness limit. The NTP task reads a short, protected clock snapshot and uses one anchor for each packet's receive/transmit timestamps; it never accesses live GPS, settings, filesystem, or display objects. GPS parsing remains in the main loop: short UI stalls use clock extrapolation, but long stalls cannot maintain independent GNSS discipline. Performance reduces avoidable servicing delays; it does not improve the GPS reference itself. Radio contention, retransmissions, client power saving, critical sections, flash operations, and WiFi scans can still delay responses. Neither profile guarantees a particular accuracy, response time, or power saving.
+
+### Profile Checks
+
+Run the portal state/persistence checks locally:
+
+```powershell
+node scripts/test_portal_modes.cjs
+```
+
+After selecting, saving, and rebooting into each profile, check the device from a client on its network. Replace the host address when using LAN mode:
+
+```powershell
+python scripts/test_device_modes.py --host 192.168.4.1 --expect-mode standard --with-http
+python scripts/test_device_modes.py --host 192.168.4.1 --expect-mode performance --with-http
+python scripts/test_device_modes.py --host 192.168.4.1 --expect-mode performance --slow-http --require-no-loss
+python scripts/test_ntp_burst.py --host 192.168.4.1 --expect-mode performance --require-no-loss
+```
+
+Run each command only with its matching profile active. These checks report observed behavior, including operation with HTTP traffic; measured network delay is not an independent verification of absolute UTC accuracy.
+
+The slow-HTTP check deliberately holds incomplete read-only requests and reports portal recovery separately. The burst check is bounded to 5-10 seconds, two valid clients, and at most 250 truncated datagrams/s; actual send rate may be lower. Host clock-safety tests are in `tests/ntp_clock_snapshot_test.cpp`. See [v0.1.14 validation](docs/preemptive-ntp-validation.md) for measured results and remaining limitations.
 
 ## Hardware Support
 
@@ -154,7 +194,11 @@ The firmware does not carry a full historical IANA TZif database, because that w
 
 ## OLED And Button
 
-The OLED cycles screens every 5 seconds by default.  There's a configurable screensaver timeout.
+The eight-page OLED cycle includes an Operating Profile screen showing the active Standard or Performance mode and actual CPU speed, using the UTC/local-time/Grid Square layout. The longer Performance label uses a smaller font to fit the screen. Saved profile changes appear here after reboot.
+
+In the web portal, hover over the Performance mode checkbox or its label for the profile description. The active/saved profile status remains visible below it.
+
+The OLED cycles screens every 5 seconds by default. The configurable screensaver is primarily there to reduce OLED burn-in; modest power savings are secondary.
 
 The user button wakes the screen. A short press cycles screens when the display is awake.
 
@@ -176,6 +220,7 @@ Defaults are conservative for a single Li-Ion cell:
 - Battery warning: 3.50 V while discharging
 - Battery cutoff: 3.20 V while discharging - When the system shuts down. 
 - AXP192 system power-down threshold: 3.00 V - This is the voltage at which the battery is so dead that the system stops monitoring it and permanent battery damage is imminent. 
+- GNSS/backup power: disabled by default to minimize powered-down battery drain. On AXP192 this is the backup-battery charger; on AXP2101 this is the GNSS backup rail. Enabling it may improve GPS warm starts, but it is a deliberate tradeoff.
 
 Low-voltage shutdown is only requested when the PMU reports that a battery is present and discharging, so USB-only operation without a battery works fine.
 
@@ -193,4 +238,4 @@ For low-rate DHCP/DNS/NTP traffic, 8 clients is a reasonable starting point on t
 - DHCP option 42 is configured through the ESP32 lwIP DHCP server option hook. Some clients don't visibly report received option 42 even when they accept the DHCP lease, and there's no guarantee that they're going to do anything with it if they do take it, hence the DNS wildcards. 
 - T-Beam v1.2 support is provisional and untested. The firmware now detects AXP192 vs AXP2101 PMUs and maps the relevant rails, but only v1.1 hardware has been validated so far.
 - Other T-Beam revisions remain unsupported unless their PMIC and rail mapping are explicitly verified. This matters because lithium batteries and power rails are involved.
-- Power usage hasn't been optimized. 
+- Standard mode reduces CPU frequency and enables STA modem sleep; whole-device power savings still need to be measured on the target hardware.

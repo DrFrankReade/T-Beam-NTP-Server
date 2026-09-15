@@ -374,6 +374,15 @@ button.danger {
     <div class="status" id="status"></div>
   </details>
 
+  <details class="panel power-panel" open>
+    <summary>Operating Profile</summary>
+    <label class="check" for="performanceMode">
+      <input id="performanceMode" type="checkbox" disabled aria-describedby="performanceState">
+      Performance mode
+    </label>
+    <p id="performanceState" class="hint" role="status" aria-live="polite">Loading operating profile.</p>
+  </details>
+
   <details class="panel network-panel">
     <summary title="Settings used when the T-Beam joins an existing WiFi network">Network Client</summary>
     <div class="grid">
@@ -581,7 +590,7 @@ button.danger {
   </details>
 
   <details class="panel power-panel">
-    <summary title="AXP192 battery and USB power settings">Power</summary>
+    <summary title="PMIC battery, USB input, and rail power settings">Power</summary>
     <div class="grid">
       <div class="span12 battery-strip" id="batteryMeter">
         <div class="battery-shell">
@@ -597,6 +606,10 @@ button.danger {
       <div class="span3 check">
         <input id="chargeEnabled" type="checkbox">
         Charging enabled
+      </div>
+      <div class="span3 check">
+        <input id="gnssBackupEnabled" type="checkbox">
+        GNSS backup power
       </div>
       <div class="span3">
         <label for="chargeCurrent">Charge current mA</label>
@@ -665,7 +678,14 @@ button.danger {
 <script>
 const $ = (id) => document.getElementById(id);
 
+// Browser-side state is deliberately small: the ESP32 remains the source of
+// truth, and this page polls/saves through JSON endpoints rather than caching.
 let current = {};
+let savedPerformanceMode = false;
+let performanceSettingsLoaded = false;
+let performanceStatus = null;
+let performanceSavePending = false;
+let performanceSaveGeneration = 0;
 let timeZoneRows = [];
 let statusTimer = 0;
 let portalTimeoutTimer = 0;
@@ -675,6 +695,7 @@ let portalExpired = false;
 const tips = {
   topline: 'Live summary of detected hardware revision, network mode, device IP, UTC/local time, and connected AP clients.',
   status: 'Live operational metrics. Each metric tile also has its own tooltip.',
+  performanceMode: 'Unchecked: Standard runs at 80 MHz for lower CPU power, with WiFi modem sleep in client (STA) mode. The AP radio stays awake.\n\nChecked: Performance runs at up to 240 MHz, services NTP more frequently, and disables WiFi modem sleep for faster responses.\n\nBoth modes use GPS/PPS timing. WiFi conditions still limit accuracy and response time; neither mode guarantees a particular precision. Press Save, then Reboot to activate a change.',
   networkModeAp: 'Start directly as the off-grid access point and skip network-client connection attempts.',
   networkModeClient: 'Try the configured network-client SSID first, then fall back to standalone AP mode if connection fails or is later lost.',
   staSsid: 'SSID of the existing WiFi network to join when Client Mode with AP Fallback is selected. Type hidden SSIDs here, or choose a scanned network below.',
@@ -714,24 +735,25 @@ const tips = {
   observeDst: 'Compatibility field retained for older saved settings.',
   autoOffset: 'Compatibility field retained for older saved settings.',
   manualOffset: 'Internal fixed UTC offset in minutes, generated from the hour/minute controls.',
-  batteryMeter: 'Live battery gauge from the AXP192. Shows USB-only operation cleanly when no battery is installed.',
-  batteryPct: 'Battery charge estimate from the AXP192 fuel gauge.',
+  batteryMeter: 'Live battery gauge from the PMIC. Shows USB-only operation cleanly when no battery is installed.',
+  batteryPct: 'Battery charge estimate from the PMIC fuel gauge.',
   batteryState: 'Charging, discharging, idle, USB-only, or PMU-offline state.',
   batteryDetails: 'Battery voltage/current detail and USB input telemetry when available.',
-  chargeEnabled: 'Allow AXP192 battery charging using the configured current and voltage limits.',
+  chargeEnabled: 'Allow PMIC battery charging using the configured current and voltage limits.',
+  gnssBackupEnabled: 'Keep GPS/GNSS backup power enabled for faster warm starts. On AXP192 this controls the backup-battery charger; leave off for the lowest powered-down battery drain.',
   chargeCurrent: 'Li-Ion charge current limit. Conservative values reduce heat and battery stress.',
   chargeVoltage: 'Li-Ion charge termination voltage. 4100 mV is conservative; 4200 mV maximizes capacity.',
   vbusLimit: 'USB/VBUS input current limit. Use 500 mA for normal USB ports, 100 mA for weak sources, Off to disable the limiter.',
   warnVoltage: 'Battery voltage that marks the power state as warning while discharging.',
   cutoffVoltage: 'Battery voltage that requests PMU shutdown while discharging after the debounce interval.',
-  sysDown: 'AXP192 system power-down threshold. Keep below the battery cutoff setting.',
-  powerKey: 'AXP192 long-press duration for PMU power-off behavior.',
+  sysDown: 'PMIC system power-down threshold. Keep below the battery cutoff setting.',
+  powerKey: 'PMIC long-press duration for power-off behavior.',
   oledCycle: 'Automatically rotate OLED status screens.',
   oledCycleSeconds: 'Seconds each OLED screen remains visible while auto-cycle is enabled.',
   screenTimeout: 'Seconds of no display activity before the OLED turns off. Use 0 to disable the screensaver.',
   portalTimeoutMinutes: 'Minutes of no portal interaction before this page stops polling and shows a reconnect button. Use 0 to disable.',
   saveBtn: 'Write the displayed settings to LittleFS. The firmware avoids flash writes until this is pressed.',
-  rebootBtn: 'Restart the T-Beam. Network mode and AP settings take effect cleanly after reboot.',
+  rebootBtn: 'Restart the T-Beam. Saved operating profile, network mode, and AP settings take effect after reboot.',
   message: 'Save, scan, and reboot status messages appear here.'
 };
 
@@ -739,20 +761,23 @@ const metricTips = {
   Mode: 'Current network mode: AP for standalone service or STA for LAN client mode.',
   Version: 'Firmware version running on this T-Beam.',
   IP: 'IPv4 address currently serving the portal and NTP.',
+  'Profile / CPU': 'Profile active for this boot and actual CPU clock. A saved profile change takes effect after reboot.',
   UTC: 'GPS-derived UTC time. NTP uses UTC and ignores local timezone settings.',
   Local: 'Display-only local time after POSIX TZ/DST or fallback offset handling.',
-  TZ: 'Timezone abbreviation, daylight-saving state, or numeric fallback offset.',
+  TZ: 'Configured local-time setting. Active abbreviation is shown only when synchronized time is available.',
   PPS: 'Whether recent GPS PPS edges are disciplining the firmware clock.',
   GPS: 'Current satellite count reported by the GPS receiver.',
   'Maidenhead / Grid Square': 'Six-character Maidenhead grid locator calculated from the current GPS fix.',
   Location: 'Current GPS latitude and longitude when a fix is fresh.',
   Altitude: 'GPS altitude in meters when available.',
   'DOP (unitless)': 'Dilution of precision reported by the GPS receiver. Lower is better; this value is unitless.',
-  Battery: 'AXP192 battery presence, voltage, and charge/discharge current.',
-  VBUS: 'USB/VBUS voltage and current reported by the AXP192.',
+  Battery: 'PMIC battery presence, voltage, and charge/discharge current.',
+  VBUS: 'USB/VBUS voltage and current reported by the PMIC.',
   'Request count': 'NTP requests, NTP responses in parentheses, and DNS query count.'
 };
 
+// Helpers below normalize missing firmware fields so older saved settings and
+// provisional hardware support do not break the portal page.
 function escAttr(value) {
   return String(value ?? '')
     .replace(/&/g, '&amp;')
@@ -845,6 +870,8 @@ function configurePortalTimeout(displaySettings = {}) {
 }
 
 function expirePortal() {
+  // After idle timeout, stop polling and replace the full UI with a reconnect
+  // button. This reduces needless AP airtime when users leave tabs open.
   portalExpired = true;
   if (statusTimer) clearInterval(statusTimer);
   if (portalTimeoutTimer) clearTimeout(portalTimeoutTimer);
@@ -892,6 +919,8 @@ function setNetworkMode(mode) {
   ($(id) || $('networkModeAp')).checked = true;
 }
 
+// Timezone presets are loaded from LittleFS. If that file is removed or edited,
+// the portal adapts without requiring a firmware rebuild.
 function getTimeMode() {
   const selected = document.querySelector('input[name="timeMode"]:checked');
   return selected ? selected.value : 'iana';
@@ -968,6 +997,8 @@ async function loadTimeZones() {
   }
 }
 
+// WiFi scanning never commits to a network by itself. Results populate a chooser
+// while the SSID field remains editable for hidden or manually entered networks.
 function setScanPrompt(text, disabled = true) {
   const select = $('scanSelect');
   if (!select) return;
@@ -991,6 +1022,8 @@ function updateApSecurityUi() {
   $('apPass').placeholder = open ? 'not used in open mode' : '';
 }
 
+// Battery rendering has to handle three honest states: PMIC unavailable, USB
+// power with no battery, and real battery telemetry.
 function batteryPercentValue(power) {
   const raw = Number(power && power.batteryPercent);
   return Number.isFinite(raw) && raw >= 0 ? Math.min(100, Math.max(0, Math.round(raw))) : null;
@@ -1149,6 +1182,7 @@ function fillTimeSettings(settings) {
 function fillPowerSettings(settings) {
   const power = valueOr(settings.power, {});
   $('chargeEnabled').checked = !!power.chargeEnabled;
+  $('gnssBackupEnabled').checked = !!power.gnssBackupEnabled;
   $('chargeCurrent').value = valueOr(power.chargeCurrentMa, 100);
   $('chargeVoltage').value = valueOr(power.chargeTargetMv, 4100);
   $('vbusLimit').value = valueOr(power.vbusCurrentLimitMa, 500);
@@ -1166,8 +1200,67 @@ function fillDisplaySettings(settings) {
   $('portalTimeoutMinutes').value = Math.round(valueOr(display.portalTimeoutSec, 300) / 60);
 }
 
+function performanceModeName(mode) {
+  if (mode === 'performance') return 'Performance';
+  if (mode === 'standard') return 'Standard';
+  return 'unknown';
+}
+
+function performanceCpuText(performance) {
+  const mhz = Number(performance && performance.cpuMhz);
+  return Number.isFinite(mhz) && mhz > 0 ? `${mhz} MHz` : 'CPU unavailable';
+}
+
+function renderPerformanceState() {
+  const state = $('performanceState');
+  if (!performanceSettingsLoaded) {
+    state.textContent = 'Loading operating profile.';
+    return;
+  }
+
+  const selected = $('performanceMode').checked;
+  const savedMode = savedPerformanceMode ? 'performance' : 'standard';
+  const activeMode = performanceStatus && performanceStatus.activeMode;
+  const activeKnown = activeMode === 'standard' || activeMode === 'performance';
+  const active = activeKnown
+    ? `${performanceModeName(activeMode)} (${performanceCpuText(performanceStatus)})`
+    : 'waiting for device status';
+  let message = `Active: ${active}. Saved: ${performanceModeName(savedMode)}.`;
+  const rebootRequired = activeKnown && activeMode !== savedMode;
+  if (rebootRequired) message += ' Reboot required to activate the saved profile.';
+  if (selected !== savedPerformanceMode) {
+    message += ` Unsaved selection: ${selected ? 'Performance' : 'Standard'}. Press Save, then Reboot to apply it.`;
+  } else if (activeKnown && !rebootRequired) {
+    message += ' The saved profile is active.';
+  }
+  state.textContent = message;
+  state.className = `hint ${selected !== savedPerformanceMode || rebootRequired ? 'warn' : ''}`;
+}
+
+function fillPerformanceSettings(settings) {
+  savedPerformanceMode = settings.performanceMode === true;
+  performanceSettingsLoaded = true;
+  $('performanceMode').checked = savedPerformanceMode;
+  $('performanceMode').disabled = false;
+  renderPerformanceState();
+}
+
+function updatePerformanceStatus(performance, acceptSavedMode = true) {
+  performanceStatus = performance || null;
+  // Runtime polling must never replace a user's unsaved checkbox selection.
+  // A response started before a save must not replace its newer saved value.
+  if (acceptSavedMode && performanceSettingsLoaded && performance &&
+      (performance.configuredMode === 'standard' || performance.configuredMode === 'performance')) {
+    savedPerformanceMode = performance.configuredMode === 'performance';
+  }
+  renderPerformanceState();
+}
+
+// Fill/read functions mirror the firmware JSON shape. The page can edit freely,
+// but the device does not persist anything until /api/save succeeds.
 function fillSettings(settings) {
   current = settings;
+  fillPerformanceSettings(settings);
   fillNetworkSettings(settings);
   fillApSettings(settings);
   fillStandaloneSettings(settings);
@@ -1182,6 +1275,7 @@ function readSettings() {
   const portalTimeoutSec = Math.max(0, Math.round(intValue($('portalTimeoutMinutes').value, 0) * 60));
 
   return {
+    performanceMode: $('performanceMode').checked,
     networkMode: getNetworkMode(),
     hostname: $('hostname').value,
     wifi: {
@@ -1226,6 +1320,7 @@ function readSettings() {
     },
     power: {
       chargeEnabled: $('chargeEnabled').checked,
+      gnssBackupEnabled: $('gnssBackupEnabled').checked,
       chargeCurrentMa: +$('chargeCurrent').value,
       chargeTargetMv: +$('chargeVoltage').value,
       vbusCurrentLimitMa: +$('vbusLimit').value,
@@ -1237,6 +1332,8 @@ function readSettings() {
   };
 }
 
+// Status rows are built as small data arrays first so visual ordering is obvious
+// and statusBatteryMetric can inject the compact battery icon tile.
 function gpsStatusClass(gps) {
   if (gps && gps.fix) return 'ok';
   return gps && gps.seen ? 'warn' : 'bad';
@@ -1252,10 +1349,19 @@ function syncedStatusClass(clock) {
 }
 
 function statusTimezone(status) {
-  if (status.timeZone) {
-    return `${status.timeZone} ${status.dstActive ? 'DST' : 'STD'}`;
+  const mode = status.localTimeMode || 'offset';
+  let configured = offsetLabel(status.localOffsetMinutes);
+
+  if (mode === 'iana') {
+    configured = status.ianaTimeZone || 'Time zone not set';
+  } else if (mode === 'posix') {
+    configured = status.posixTimezone ? `POSIX ${status.posixTimezone}` : 'POSIX rule not set';
   }
-  return offsetLabel(status.localOffsetMinutes);
+
+  if (status.timeZone) {
+    return `${configured} (${status.timeZone} ${status.dstActive ? 'DST' : 'STD'})`;
+  }
+  return configured;
 }
 
 function formatSatelliteCount(gps) {
@@ -1313,7 +1419,8 @@ function identityMetricRows(status) {
   return [
     ['Mode', status.mode],
     ['Version', status.version || ''],
-    ['IP', status.ip]
+    ['IP', status.ip],
+    ['Profile / CPU', `${performanceModeName(status.performance && status.performance.activeMode)} / ${performanceCpuText(status.performance)}`]
   ];
 }
 
@@ -1367,7 +1474,8 @@ function renderStatus(status) {
   $('status').innerHTML = rows + statusBatteryMetric(status.power || {});
 }
 
-function updateStatusPage(status) {
+function updateStatusPage(status, acceptSavedMode = true) {
+  updatePerformanceStatus(status.performance, acceptSavedMode);
   updateBatteryMeter(status.power);
   updateTopline(status);
   renderStatus(status);
@@ -1377,14 +1485,18 @@ async function refreshStatus() {
   if (portalExpired) return;
 
   try {
+    const generation = performanceSaveGeneration;
     const status = await getJson('/api/status');
-    updateStatusPage(status);
+    updateStatusPage(status, !performanceSavePending && generation === performanceSaveGeneration);
   } catch (error) {
     setMsg(error.message, 'bad');
   }
 }
 
 async function saveSettings() {
+  if (performanceSavePending) return;
+  performanceSavePending = true;
+  $('saveBtn').disabled = true;
   try {
     setMsg('Saving');
     const payload = readSettings();
@@ -1393,10 +1505,17 @@ async function saveSettings() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload)
     });
+    current = payload;
+    savedPerformanceMode = payload.performanceMode;
+    performanceSaveGeneration++;
     configurePortalTimeout(payload.display);
-    setMsg('Saved. Reboot to apply network changes.', 'ok');
+    setMsg('Saved. Reboot to apply operating profile and network changes.', 'ok');
   } catch (error) {
     setMsg(error.message, 'bad');
+  } finally {
+    performanceSavePending = false;
+    $('saveBtn').disabled = false;
+    renderPerformanceState();
   }
 }
 
@@ -1406,6 +1525,8 @@ async function rebootDevice() {
   setMsg('Rebooting');
 }
 
+// Scan results are sorted by RSSI but start with a non-committal prompt. The
+// strongest AP is visible without being silently copied into the SSID field.
 function onScanSelectionChanged() {
   const select = $('scanSelect');
   if (!select.value) return;
@@ -1484,6 +1605,7 @@ async function scanNetworks() {
 }
 
 function wireActions() {
+  $('performanceMode').onchange = renderPerformanceState;
   $('saveBtn').onclick = saveSettings;
   $('rebootBtn').onclick = rebootDevice;
   $('scanSelect').onchange = onScanSelectionChanged;
@@ -1491,6 +1613,8 @@ function wireActions() {
 }
 
 async function load() {
+  // Wire UI first, then fetch dynamic data. Status polling starts last so slow
+  // timezone/settings loads cannot race partial DOM state.
   installPortalActivityWatch();
   resetPortalTimer();
   applyTooltips();

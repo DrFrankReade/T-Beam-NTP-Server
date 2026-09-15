@@ -23,6 +23,8 @@ static const char *pmicModelLabel() {
 }
 
 static bool readPmicRegister(uint8_t reg, uint8_t &value) {
+  // AXP192 and AXP2101 answer at the same I2C address on these boards. Register
+  // 0x03 differentiates the PMIC and therefore the likely T-Beam hardware rev.
   Wire.beginTransmission(AXP192_SLAVE_ADDRESS);
   Wire.write(reg);
   if (Wire.endTransmission(false) != 0) {
@@ -63,6 +65,7 @@ static uint8_t chargeCurrentOptionAxp192(uint16_t ma) {
       {630, XPOWERS_AXP192_CHG_CUR_630MA},
       {700, XPOWERS_AXP192_CHG_CUR_700MA},
   };
+  // Choose the nearest supported value at or below the requested current.
   uint8_t selected = map[0].opt;
   for (const CurrentMap &entry : map) {
     if (ma >= entry.ma) {
@@ -133,6 +136,8 @@ static uint8_t powerOffOption(uint8_t seconds) {
 
 static uint16_t normalizedSysPowerDownMv() {
   uint16_t sysDown = settings.sysPowerDownMv;
+  // PMIC register fields are 100 mV steps. Round down to avoid an unexpectedly
+  // higher shutdown threshold than the user requested.
   sysDown = (sysDown / 100) * 100;
   return clampU16(sysDown, 2600, 3300);
 }
@@ -166,6 +171,25 @@ static void applyPowerSettingsAxp192() {
   } else {
     pmu192.disableCharge();
   }
+
+  // AXP192 exposes VBACKUP as a backup-battery charger. Leave it off by default
+  // for minimum standby drain; if explicitly enabled, use the gentlest current.
+  pmu192.setBackupBattChargerVoltage(XPOWERS_AXP192_BACKUP_BAT_VOL_3V1);
+  pmu192.setBackupBattChargerCurr(XPOWERS_AXP192_BACKUP_BAT_CUR_50UA);
+  if (settings.gnssBackupEnabled) {
+    pmu->enablePowerOutput(XPOWERS_VBACKUP);
+  } else {
+    pmu->disablePowerOutput(XPOWERS_VBACKUP);
+  }
+}
+
+static void applyAxp2101GnssBackupPower() {
+  if (settings.gnssBackupEnabled) {
+    pmu->setPowerChannelVoltage(XPOWERS_VBACKUP, 3300);
+    pmu->enablePowerOutput(XPOWERS_VBACKUP);
+  } else {
+    pmu->disablePowerOutput(XPOWERS_VBACKUP);
+  }
 }
 
 static void applyPowerSettingsAxp2101() {
@@ -187,6 +211,8 @@ static void applyPowerSettingsAxp2101() {
   } else {
     pmu2101.disableCellbatteryCharge();
   }
+
+  applyAxp2101GnssBackupPower();
 }
 
 static void applyPowerSettings() {
@@ -202,6 +228,8 @@ static void applyPowerSettings() {
 }
 
 static void configureAxp192Rails() {
+  // T-Beam v1.1/AXP192: keep GPS/OLED-related rails enabled and explicitly turn
+  // off unused LoRa-facing rails. Protected channels resist accidental disable.
   pmu192.setChargingLedMode(XPOWERS_CHG_LED_CTRL_CHG);
   pmu192.disableTSPinMeasure();
   pmu192.setProtectedChannel(XPOWERS_DCDC3);
@@ -213,12 +241,18 @@ static void configureAxp192Rails() {
   pmu192.setLDO2Voltage(3300);
   pmu192.disableLDO2();
   pmu192.disableDC2();
+  applyPowerSettingsAxp192();
 }
 
 static void configureAxp2101Rails() {
+  // T-Beam v1.2/AXP2101 support is provisional. DCDC1 must remain protected on
+  // v1.2 because disabling it can remove power from core board functions.
   pmu2101.setChargingLedMode(XPOWERS_CHG_LED_CTRL_CHG);
   pmu2101.disableTSPinMeasure();
   pmu2101.setProtectedChannel(XPOWERS_DCDC1);
+  // When the PMIC is asked to shut down, bleed switched rails instead of leaving
+  // GPS/radio-side capacitance floating. This is AXP2101-specific.
+  pmu2101.enableInternalDischarge();
 
   pmu->disablePowerOutput(XPOWERS_DCDC2);
   pmu->disablePowerOutput(XPOWERS_DCDC3);
@@ -235,8 +269,25 @@ static void configureAxp2101Rails() {
   pmu->disablePowerOutput(XPOWERS_DLDO1);
   pmu->disablePowerOutput(XPOWERS_DLDO2);
   pmu->disablePowerOutput(XPOWERS_CPULDO);
-  pmu->setPowerChannelVoltage(XPOWERS_VBACKUP, 3300);
-  pmu->enablePowerOutput(XPOWERS_VBACKUP);
+  applyAxp2101GnssBackupPower();
+}
+
+static void shedNonessentialRailsForShutdown() {
+  if (!pmu) {
+    return;
+  }
+
+  if (pmicModel == PmicModel::Axp2101) {
+    pmu2101.enableInternalDischarge();
+    pmu->disablePowerOutput(XPOWERS_VBACKUP);
+    pmu->disablePowerOutput(XPOWERS_ALDO2);
+    pmu->disablePowerOutput(XPOWERS_ALDO3);
+  } else if (pmicModel == PmicModel::Axp192) {
+    pmu->disablePowerOutput(XPOWERS_VBACKUP);
+    pmu192.disableLDO2();
+    pmu192.disableLDO3();
+    pmu192.disableDC2();
+  }
 }
 
 static void enablePowerTelemetry() {
@@ -255,6 +306,8 @@ static void configurePmuInterrupts() {
     return;
   }
   if (pmicModel == PmicModel::Axp2101) {
+    // Keep IRQs limited to power-source, battery, and button events. Charging
+    // status updates then wake the UI without generating constant interrupt load.
     pmu2101.disableIRQ(XPOWERS_AXP2101_ALL_IRQ);
     pmu2101.clearIrqStatus();
     pmu2101.enableIRQ(XPOWERS_AXP2101_VBUS_REMOVE_IRQ |
@@ -280,6 +333,8 @@ static void configurePmuInterrupts() {
 }
 
 static bool beginDetectedPmic(PmicModel model) {
+  // Try the model-specific driver only after the chip ID path has told us what
+  // to expect, with a fallback probe in beginPower() for imperfect clone boards.
   if (model == PmicModel::Axp2101 &&
       pmu2101.begin(Wire, AXP2101_SLAVE_ADDRESS, PIN_I2C_SDA, PIN_I2C_SCL)) {
     rememberDetectedPmic(PmicModel::Axp2101, pmu2101.getChipID());
@@ -308,6 +363,8 @@ static void beginPower() {
   }
 
   if (!powerState.online) {
+    // If register 0x03 read failed, try both drivers before giving up. Running
+    // without a PMIC is allowed so USB-only lab testing stays possible.
     powerState.online = beginDetectedPmic(PmicModel::Axp2101) ||
                         beginDetectedPmic(PmicModel::Axp192);
   }
@@ -335,6 +392,8 @@ static bool powerPollDue() {
 
 static float measuredBatteryCurrentMa() {
   if (pmicModel != PmicModel::Axp192) {
+    // The AXP2101 path currently exposes voltage/status reliably; leave current
+    // as zero until tested on real v1.2 hardware.
     return 0.0f;
   }
   if (powerState.charging) {
@@ -388,6 +447,8 @@ static bool batteryDischargingBelow(uint16_t thresholdMv) {
 static void updatePowerWarning(bool wasWarning) {
   powerState.warning = batteryDischargingBelow(settings.warningVoltageMv);
   if (powerState.warning && !wasWarning) {
+    // Wake once on transition into warning. The screensaver may turn off again;
+    // do not keep the OLED on while the battery is already low.
     wakeOledForPowerWarning();
   }
 }
@@ -404,8 +465,10 @@ static void updatePowerCutoff() {
   }
   powerState.cutoffPending = true;
   if (millis() - lowBatterySinceMs > BATTERY_CUTOFF_DEBOUNCE_MS) {
+    // Debounce avoids shutting down on a transient RF/CPU load sag.
     Serial.println("Battery below cutoff while discharging; requesting PMU shutdown");
     if (pmu) {
+      shedNonessentialRailsForShutdown();
       pmu->shutdown();
     }
   }
@@ -439,6 +502,8 @@ static void handlePmuIrq() {
   pmuIrqPending = false;
   pmu->getIrqStatus();
   if (pmu->isPekeyShortPressIrq()) {
+    // Runtime short press is display wake/page cycle only. Factory reset is
+    // intentionally restricted to the boot-time confirmation sequence.
     bool wokeDisplay = oledSleeping;
     wakeOled();
     if (!wokeDisplay) {

@@ -123,10 +123,14 @@ static bool isAsciiAlnum(char c) {
 }
 
 static bool isPosixTimezoneChar(char c) {
+  // POSIX TZ strings are compact rule expressions; allow printable ASCII only
+  // and leave semantic validation to tzset().
   return c >= 33 && c <= 126;
 }
 
 static bool isIanaTimezoneChar(char c) {
+  // Stored IANA names are paths like America/Los_Angeles. Keep the character
+  // set tight because the name is used for LittleFS table lookup.
   return isAsciiAlnum(c) || c == '/' || c == '_' || c == '-' || c == '+';
 }
 
@@ -258,6 +262,8 @@ static void addNtpHost(const String &rawHost) {
 }
 
 static void addDefaultNtpHosts() {
+  // These are DNS names clients commonly ask for. In standalone mode they map
+  // back to the T-Beam, so pools and round-robin names are useful aliases.
   const char *defaults[] = {
       "time.cloudflare.com", "time.google.com", "time1.google.com",
       "time2.google.com", "time3.google.com", "time4.google.com",
@@ -294,6 +300,8 @@ static void setWifiDefaults() {
 }
 
 static void setApDefaults() {
+  // {mac} makes the factory AP name unique while still being predictable on the
+  // OLED and in the web UI.
   copyText(settings.apSsid, sizeof(settings.apSsid), "TBeam-NTP-{mac}");
   copyText(settings.apPassword, sizeof(settings.apPassword), DEFAULT_AP_PASSWORD);
   settings.apSecurityMode = ApSecurityMode::Wpa2;
@@ -327,7 +335,10 @@ static void setDisplayDefaults() {
 }
 
 static void setPowerDefaults() {
+  // Conservative Li-Ion defaults: charging is enabled, but target voltage and
+  // current stay below maximum-capacity/high-heat settings.
   settings.chargeEnabled = true;
+  settings.gnssBackupEnabled = false;
   settings.chargeCurrentMa = 280;
   settings.chargeTargetMv = 4100;
   settings.vbusCurrentLimitMa = 500;
@@ -338,6 +349,7 @@ static void setPowerDefaults() {
 }
 
 static void setHardDefaults() {
+  settings.performanceMode = false;
   setWifiDefaults();
   setApDefaults();
   setStandaloneDefaults();
@@ -403,6 +415,8 @@ static void applyApSettingsJson(JsonObject ap) {
 }
 
 static void normalizeNetworkSettings(bool explicitNetworkStartMode) {
+  // Older settings files predate the explicit network-mode switch. Preserve the
+  // expected behavior by treating any saved STA SSID as client-with-fallback.
   if (!explicitNetworkStartMode && strlen(settings.staSsid) > 0) {
     settings.networkStartMode = NetworkStartMode::ClientWithApFallback;
   }
@@ -445,6 +459,7 @@ static void applyTimeSettingsJson(JsonObject time) {
   if (time["mode"].is<const char *>()) {
     settings.localTimeMode = parseLocalTimeMode(time["mode"], settings.localTimeMode);
   } else if (time["observeDst"].is<bool>()) {
+    // Compatibility path for settings saved before the radio-button time modes.
     settings.localTimeMode = settings.observeDst ? LocalTimeMode::Posix : LocalTimeMode::Offset;
   }
   if (time["ianaTimeZone"].is<const char *>()) {
@@ -469,6 +484,8 @@ static void applyDisplaySettingsJson(JsonObject displaySettings) {
 }
 
 static uint16_t normalizedVbusLimit(uint16_t limitMa) {
+  // AXP192 exposes only a small set of USB current-limit choices through this
+  // driver. Clamp to supported values instead of pretending arbitrary mA works.
   if (limitMa == 100 || limitMa == 500 || limitMa == 0) {
     return limitMa;
   }
@@ -488,6 +505,7 @@ static void applyPowerSettingsJson(JsonObject power) {
   }
 
   settings.chargeEnabled = power["chargeEnabled"] | settings.chargeEnabled;
+  settings.gnssBackupEnabled = power["gnssBackupEnabled"] | settings.gnssBackupEnabled;
   settings.chargeCurrentMa = clampU16(power["chargeCurrentMa"] | settings.chargeCurrentMa, 100, 700);
   settings.chargeTargetMv = clampU16(power["chargeTargetMv"] | settings.chargeTargetMv, 4100, 4200);
   settings.vbusCurrentLimitMa = normalizedVbusLimit(power["vbusCurrentLimitMa"] | settings.vbusCurrentLimitMa);
@@ -498,6 +516,9 @@ static void applyPowerSettingsJson(JsonObject power) {
 }
 
 static bool applySettingsJson(JsonDocument &doc) {
+  if (doc["performanceMode"].is<bool>()) {
+    settings.performanceMode = doc["performanceMode"].as<bool>();
+  }
   bool explicitNetworkStartMode = applyNetworkStartModeJson(doc);
   applyHostnameJson(doc);
   applyWifiSettingsJson(doc["wifi"].as<JsonObject>());
@@ -570,6 +591,7 @@ static void writeDisplaySettingsJson(JsonDocument &doc) {
 static void writePowerSettingsJson(JsonDocument &doc) {
   JsonObject power = doc.createNestedObject("power");
   power["chargeEnabled"] = settings.chargeEnabled;
+  power["gnssBackupEnabled"] = settings.gnssBackupEnabled;
   power["chargeCurrentMa"] = settings.chargeCurrentMa;
   power["chargeTargetMv"] = settings.chargeTargetMv;
   power["vbusCurrentLimitMa"] = settings.vbusCurrentLimitMa;
@@ -580,6 +602,7 @@ static void writePowerSettingsJson(JsonDocument &doc) {
 }
 
 static void settingsToJson(JsonDocument &doc) {
+  doc["performanceMode"] = settings.performanceMode;
   doc["networkMode"] = networkStartModeName(settings.networkStartMode);
   doc["hostname"] = settings.hostname;
 
@@ -613,6 +636,8 @@ static bool loadSettingsFile(const char *path) {
 }
 
 static bool loadSettings() {
+  // Runtime settings win, then factory defaults from LittleFS, then compiled
+  // defaults. This lets a combined binary reset to a useful portal immediately.
   setHardDefaults();
   if (loadSettingsFile("/settings.json")) {
     Serial.println("Loaded /settings.json");
@@ -627,6 +652,8 @@ static bool loadSettings() {
 }
 
 static bool saveSettings() {
+  // The only normal flash write path for settings. The web UI edits RAM first
+  // and reaches this function only after the user presses Save.
   PsramJsonDocument doc(12288);
   settingsToJson(doc);
   File file = LittleFS.open("/settings.json", "w");
@@ -640,6 +667,8 @@ static bool saveSettings() {
 }
 
 static bool littleFsFileExists(const char *path) {
+  // Some LittleFS builds report file.open failures oddly with leading slashes,
+  // so walk the root directory and compare normalized names.
   String target = path ? path : "";
   if (target.startsWith("/")) {
     target.remove(0, 1);
@@ -718,6 +747,8 @@ static void trimHostnameDashes(String &host) {
 }
 
 static String sanitizedHostname() {
+  // Hostnames are used for mDNS and WiFi station identity. Normalize to a
+  // conservative DNS label instead of storing a second hidden hostname field.
   String host = settings.hostname;
   host.trim();
   host.toLowerCase();

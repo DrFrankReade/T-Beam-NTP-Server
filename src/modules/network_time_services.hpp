@@ -31,6 +31,8 @@ static bool hostMatchesNtpList(String host) {
 }
 
 static bool isCaptiveProbeHost(const String &host) {
+  // Common OS captive-portal checks. Answering these in AP mode gets users to
+  // the configuration page without requiring internet connectivity.
   static const char *probes[] = {
       "captive.apple.com", "www.apple.com", "connectivitycheck.gstatic.com",
       "clients3.google.com", "www.google.com", "www.msftconnecttest.com",
@@ -54,6 +56,8 @@ static bool shouldAnswerDns(String host, bool &aliasHit) {
   if (host == sanitizedHostname() || host == sanitizedHostname() + ".local") {
     return true;
   }
+  // NTP aliases are intentional off-grid convenience: clients configured for a
+  // public time hostname still reach the local GPS-disciplined server.
   if (settings.dnsNtpAliases && hostMatchesNtpList(host)) {
     aliasHit = true;
     return true;
@@ -71,6 +75,8 @@ static bool readDnsName(const uint8_t *packet, size_t len, size_t &offset, Strin
     if (labelLen == 0) {
       return true;
     }
+    // Queries from clients should be plain labels. We reject compression here to
+    // keep the parser bounded and avoid pointer-loop handling in tiny firmware.
     if ((labelLen & 0xC0) != 0 || labelLen > 63 || offset + labelLen > len) {
       return false;
     }
@@ -109,6 +115,8 @@ static bool shouldAnswerDnsQuestion(const DnsQuestion &question, bool &aliasHit)
 
 static void writeDnsResponseHeader(uint8_t *response, const uint8_t *request, size_t questionEnd, bool answer) {
   memcpy(response, request, questionEnd);
+  // QR=1, opcode copied as standard query response, RA=0. NXDOMAIN is used for
+  // names we deliberately do not answer.
   response[2] = 0x81;
   response[3] = answer ? 0x80 : 0x83;
   response[4] = 0x00;
@@ -123,6 +131,7 @@ static size_t appendDnsARecord(uint8_t *response, size_t responseLen, size_t res
     return responseLen;
   }
 
+  // Name pointer 0xC00C refers back to the original QNAME at DNS header offset 12.
   response[responseLen++] = 0xC0;
   response[responseLen++] = 0x0C;
   response[responseLen++] = 0x00;
@@ -176,6 +185,7 @@ static void processDns() {
   if (!dnsOnline) {
     return;
   }
+  // Bound packet work per loop so a burst of DNS cannot starve GPS/PPS updates.
   for (uint8_t handled = 0; handled < 4; ++handled) {
     int packetSize = dnsUdp.parsePacket();
     if (packetSize <= 0) {
@@ -188,111 +198,6 @@ static void processDns() {
   }
 }
 
-static void encodeNtpTimestamp(uint8_t *out, uint64_t unixUsec) {
-  uint64_t seconds = unixUsec / 1000000ULL + UNIX_TO_NTP_SECONDS;
-  uint64_t fraction = ((unixUsec % 1000000ULL) << 32) / 1000000ULL;
-  uint32_t sec32 = static_cast<uint32_t>(seconds);
-  uint32_t frac32 = static_cast<uint32_t>(fraction);
-  out[0] = sec32 >> 24;
-  out[1] = sec32 >> 16;
-  out[2] = sec32 >> 8;
-  out[3] = sec32;
-  out[4] = frac32 >> 24;
-  out[5] = frac32 >> 16;
-  out[6] = frac32 >> 8;
-  out[7] = frac32;
-}
-
-static void encodeNtpShort(uint8_t *out, float seconds) {
-  uint32_t value = static_cast<uint32_t>(seconds * 65536.0f + 0.5f);
-  out[0] = value >> 24;
-  out[1] = value >> 16;
-  out[2] = value >> 8;
-  out[3] = value;
-}
-
-static int readNtpRequest(uint8_t *request, size_t requestSize) {
-  memset(request, 0, requestSize);
-  int len = ntpUdp.read(request, requestSize);
-  while (ntpUdp.available()) {
-    ntpUdp.read();
-  }
-  return len;
-}
-
-static bool ntpServingClockHealthy(uint64_t &recvUsec) {
-  bool synced = getClockUnixUsec(recvUsec);
-  // Fail closed: PPS can maintain phase briefly, but fresh NMEA proves the GPS
-  // receiver is still reporting valid absolute UTC rather than stale holdover.
-  return synced && hasFreshGpsTime();
-}
-
-static uint8_t sanitizedNtpVersion(const uint8_t *request) {
-  uint8_t version = (request[0] >> 3) & 0x07;
-  return version < 3 || version > 4 ? 4 : version;
-}
-
-static void buildNtpResponse(const uint8_t *request, uint8_t *response, uint64_t recvUsec) {
-  memset(response, 0, NTP_PACKET_SIZE);
-  bool ppsLocked = hasRecentPps();
-  response[0] = (0 << 6) | (sanitizedNtpVersion(request) << 3) | 4;
-  response[1] = 1;
-  response[2] = request[2] ? request[2] : 6;
-  response[3] = ppsLocked ? static_cast<uint8_t>(-20) : static_cast<uint8_t>(-10);
-  encodeNtpShort(response + 4, 0.0f);
-  encodeNtpShort(response + 8, ppsLocked ? 0.001f : 0.250f);
-  response[12] = 'G';
-  response[13] = 'P';
-  response[14] = 'S';
-  response[15] = ppsLocked ? 0x00 : 'N';
-  memcpy(response + 24, request + 40, 8);
-
-  uint64_t refUsec = static_cast<uint64_t>(clockAnchorEpoch) * 1000000ULL;
-  uint64_t txUsec = recvUsec;
-  getClockUnixUsec(txUsec);
-  encodeNtpTimestamp(response + 16, refUsec);
-  encodeNtpTimestamp(response + 32, recvUsec);
-  encodeNtpTimestamp(response + 40, txUsec);
-}
-
-static void sendNtpResponse(const uint8_t *response, size_t responseSize) {
-  ntpUdp.beginPacket(ntpUdp.remoteIP(), ntpUdp.remotePort());
-  ntpUdp.write(response, responseSize);
-  ntpUdp.endPacket();
-}
-
-static void handleNtpPacket() {
-  uint8_t request[NTP_PACKET_SIZE];
-  if (readNtpRequest(request, sizeof(request)) < static_cast<int>(NTP_PACKET_SIZE)) {
-    return;
-  }
-
-  ntpRequestCount++;
-  uint64_t recvUsec = 0;
-  if (!ntpServingClockHealthy(recvUsec)) {
-    ntpSuppressedCount++;
-    return;
-  }
-
-  uint8_t response[NTP_PACKET_SIZE];
-  buildNtpResponse(request, response, recvUsec);
-  sendNtpResponse(response, sizeof(response));
-  ntpResponseCount++;
-}
-
-static void processNtp() {
-  if (!ntpOnline) {
-    return;
-  }
-  for (uint8_t handled = 0; handled < 8; ++handled) {
-    int packetSize = ntpUdp.parsePacket();
-    if (packetSize <= 0) {
-      return;
-    }
-
-    handleNtpPacket();
-  }
-}
 
 static void configureDhcpOptions() {
   ip_addr_t dnsServer;
@@ -302,6 +207,8 @@ static void configureDhcpOptions() {
   dhcps_set_option_info(OFFER_DNS, &dnsOffer, sizeof(dnsOffer));
 
   if (settings.dhcpOption42) {
+    // DHCP option 42 tells AP clients to use the T-Beam itself as their NTP
+    // server, which avoids manual client configuration in standalone mode.
     ip4_addr_t ntpServer;
     IP4_ADDR(&ntpServer, settings.apIp[0], settings.apIp[1], settings.apIp[2], settings.apIp[3]);
     dhcps_set_option_info(NETWORK_TIME_PROTOCOL_SERVERS, &ntpServer, sizeof(ntpServer));
@@ -336,12 +243,6 @@ static void startMdns() {
   }
 }
 
-static void startNtp() {
-  if (!ntpOnline) {
-    ntpOnline = ntpUdp.begin(NTP_PORT);
-    Serial.printf("NTP server %s on UDP/%u\n", ntpOnline ? "started" : "failed", NTP_PORT);
-  }
-}
 
 static bool softApIsOpen() {
   return settings.apSecurityMode == ApSecurityMode::Open;
@@ -380,6 +281,8 @@ static bool applySoftApSecurityOverride() {
     return false;
   }
 
+  // WiFi.softAP directly exposes WPA2 only. Newer auth combinations are applied
+  // after start through the ESP-IDF AP config.
   conf.ap.authmode = apWifiAuthMode(settings.apSecurityMode);
   conf.ap.pairwise_cipher = softApPairwiseCipher();
   esp_err_t err = esp_wifi_set_config(WIFI_IF_AP, &conf);
@@ -407,8 +310,10 @@ static void startApMode() {
   networkMode = NetworkMode::ApFallback;
   WiFi.mode(WIFI_AP_STA);
   WiFi.disconnect(false, false);
-  WiFi.setSleep(false);
+  applyOperatingWifiPolicy(false);
 
+  // The T-Beam is both gateway and service endpoint in standalone mode. The
+  // DHCP range starts just above the AP IP to keep 192.168.4.1 stable.
   IPAddress leaseStart = settings.apIp;
   leaseStart[3] = min<uint8_t>(settings.apIp[3] + 1, 250);
   WiFi.softAPConfig(settings.apIp, settings.apIp, settings.apSubnet, leaseStart);
@@ -433,7 +338,7 @@ static bool startStaMode() {
 
   networkMode = NetworkMode::Sta;
   WiFi.mode(WIFI_STA);
-  WiFi.setSleep(false);
+  applyOperatingWifiPolicy(true);
   WiFi.setHostname(sanitizedHostname().c_str());
 
   if (settings.staDhcp) {
@@ -446,6 +351,8 @@ static bool startStaMode() {
   WiFi.begin(settings.staSsid, settings.staPassword);
   uint32_t deadline = millis() + settings.staConnectTimeoutSec * 1000UL;
   while (millis() < deadline && WiFi.status() != WL_CONNECTED) {
+    // Keep disciplining time while waiting for a LAN connection attempt.
+    handlePps();
     consumeGps();
     handlePps();
     delay(100);
