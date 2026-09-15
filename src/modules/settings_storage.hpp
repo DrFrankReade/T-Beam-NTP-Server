@@ -702,11 +702,13 @@ static void refreshLittleFsPresenceFlags() {
 
 static String macSuffix() {
   uint64_t mac = ESP.getEfuseMac();
+  // getEfuseMac() stores the MAC bytes in little-endian order. Bytes 3-5
+  // are the final three bytes in the usual colon-separated MAC notation.
   char buf[7];
   snprintf(buf, sizeof(buf), "%02X%02X%02X",
-           static_cast<uint8_t>(mac >> 16),
-           static_cast<uint8_t>(mac >> 8),
-           static_cast<uint8_t>(mac));
+           static_cast<uint8_t>(mac >> 24),
+           static_cast<uint8_t>(mac >> 32),
+           static_cast<uint8_t>(mac >> 40));
   return String(buf);
 }
 

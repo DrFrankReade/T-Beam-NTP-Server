@@ -102,7 +102,7 @@ By default, the device starts in explicit Standalone AP Mode:
 - NTP: UDP/123 on the device IP
 - DNS: UDP/53 on the device IP
 
-The `{mac}` placeholder in the default AP SSID is expanded by the firmware to the last six hex digits of the unit MAC address, for example `TBeam-NTP-55B594`.
+The `{mac}` placeholder in the default AP SSID is expanded by the firmware to the last three bytes of the ESP32 factory MAC address, written as six uppercase hex digits without separators. For example, `94:B5:55:C7:77:4C` becomes `TBeam-NTP-C7774C`.
 
 In AP mode, DHCP advertises the T-Beam as DNS and, when enabled, NTP server via DHCP option 42. DNS answers editable NTP aliases such as `time.cloudflare.com`, `time.google.com`, `time.nist.gov`, `pool.ntp.org`, and common OS time hosts with the T-Beam AP IP.
 
