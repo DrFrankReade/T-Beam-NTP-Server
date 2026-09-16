@@ -29,6 +29,10 @@ NTP itself is always UTC. Local time and daylight-saving settings only affect th
 
 - Never transmits LoRa. OK to disconnect the antenna. Bluetooth is not used by the firmware.
 
+## What To Expect
+
+ - Performance isn't stellar. Excellent for most ham radio work, but Expect +/- 20 milliseconds due to jitter, although it does average out over the course of a few dozen samples. Unless you're using Chrony or something like it, this is about as good as you can expect. 
+
 ## Current Build
 
 - Firmware version: `v0.1.15`
